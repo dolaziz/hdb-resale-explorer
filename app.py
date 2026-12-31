@@ -703,7 +703,7 @@ def _get_index_html(full):
 
 # ---------------------------------------------------------------- http
 class Handler(BaseHTTPRequestHandler):
-    server_version = "sgpfyi/1.0"
+    server_version = "sgpfyi/1.1"
     protocol_version = "HTTP/1.1"
     timeout = 30  # close idle keep-alive sockets (above 15s tile fetch timeout)
 
