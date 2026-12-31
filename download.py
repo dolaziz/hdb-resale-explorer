@@ -8,6 +8,7 @@ data.gov.sg download flow (v1 open API):
 import json
 import os
 import sys
+import threading
 import time
 import urllib.request
 
@@ -17,6 +18,12 @@ DATASETS = {
     "resale_2012_2014": "d_2d5ff9ea31397b66239f245f57751537",
     "resale_2015_2016": "d_ea9ed51da2787afaf8e51f827c304208",
     "resale_2017_now": "d_8b84c4ee58e3cfc0ece0d773c8ca6abc",
+}
+
+HISTORICAL_DATASETS = {
+    "resale_2000_2012",
+    "resale_2012_2014",
+    "resale_2015_2016",
 }
 
 # OneMap building dump (block <-> postal code <-> lat/lon), refreshed from the
@@ -85,14 +92,46 @@ def fetch_buildings(dest):
 
 def main():
     os.makedirs(RAW_DIR, exist_ok=True)
-    only = sys.argv[1:] or list(DATASETS)
+    args = sys.argv[1:]
+    force = "--force" in args
+    selected = [a for a in args if a != "--force"]
+    only = selected or list(DATASETS)
+
+    buildings_err = []
+    buildings_thread = None
+    if not selected:
+        bdest = os.path.join(RAW_DIR, "buildings.json")
+
+        def _run_buildings():
+            try:
+                fetch_buildings(bdest)
+            except Exception as e:  # noqa: BLE001
+                buildings_err.append(e)
+
+        buildings_thread = threading.Thread(target=_run_buildings, daemon=True)
+        buildings_thread.start()
+
+    fetched_any = False
     for name in only:
         dsid = DATASETS[name]
         dest = os.path.join(RAW_DIR, f"{name}.csv")
+        if (
+            not force
+            and name in HISTORICAL_DATASETS
+            and os.path.exists(dest)
+            and os.path.getsize(dest) > 0
+        ):
+            print(f"[skip] {name:22s} (exists; use --force to refresh)", flush=True)
+            continue
+        if fetched_any:
+            time.sleep(2)
         fetch_dataset(name, dsid, dest)
-        time.sleep(2)
-    if not sys.argv[1:]:
-        fetch_buildings(os.path.join(RAW_DIR, "buildings.json"))
+        fetched_any = True
+
+    if buildings_thread is not None:
+        buildings_thread.join()
+        if buildings_err:
+            raise buildings_err[0]
 
 
 if __name__ == "__main__":

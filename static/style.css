@@ -194,7 +194,7 @@ main { max-width: 1080px; margin: 0 auto; padding: 0 20px 40px; }
   position: absolute; width: 256px; height: 256px; user-select: none;
   -webkit-user-drag: none; image-rendering: auto;
 }
-html[data-theme="dark"] .maptiles img {
+html[data-theme="dark"] .maptiles {
   filter: invert(1) hue-rotate(180deg) brightness(.92) contrast(.92) saturate(.8);
 }
 .mappin {
