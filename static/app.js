@@ -5,20 +5,37 @@
   const $ = (s, r = document) => r.querySelector(s);
   const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 
+  const fmtInt = new Intl.NumberFormat("en-SG", { minimumFractionDigits: 0, maximumFractionDigits: 0 });
+  const fmtByDp = new Map([[0, fmtInt]]);
+  const getMoneyFmt = (dp) => {
+    let f = fmtByDp.get(dp);
+    if (!f) {
+      f = new Intl.NumberFormat("en-SG", { minimumFractionDigits: dp, maximumFractionDigits: dp });
+      fmtByDp.set(dp, f);
+    }
+    return f;
+  };
   const money = (n, dp = 0) =>
-    n == null || isNaN(n) ? "—" :
-      "$" + Number(n).toLocaleString("en-SG", { minimumFractionDigits: dp, maximumFractionDigits: dp });
+    n == null || isNaN(n) ? "—" : "$" + getMoneyFmt(dp).format(Number(n));
   const pctTxt = (v) => v == null ? "—" : (v > 0 ? "+" : "") + v.toFixed(1) + "%";
   const pctCls = (v) => v == null ? "" : v > 0.05 ? "up" : v < -0.05 ? "down" : "";
-  const num = (n) => n == null ? "—" : Number(n).toLocaleString("en-SG");
+  const num = (n) => n == null ? "—" : fmtInt.format(Number(n));
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const cssVar = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
-  const themeColors = () => ({
-    ink: cssVar("--ink"), muted: cssVar("--muted"), line: cssVar("--line"),
-    grid: cssVar("--rowsep"), accent: cssVar("--accent"), blue: cssVar("--blue"),
-    tipBg: cssVar("--tip-bg"), tipInk: cssVar("--tip-ink"),
-  });
+  let cachedTheme = null;
+  let cachedColors = null;
+  const themeColors = () => {
+    const t = document.documentElement.getAttribute("data-theme") || "light";
+    if (cachedColors && cachedTheme === t) return cachedColors;
+    cachedTheme = t;
+    cachedColors = {
+      ink: cssVar("--ink"), muted: cssVar("--muted"), line: cssVar("--line"),
+      grid: cssVar("--rowsep"), accent: cssVar("--accent"), blue: cssVar("--blue"),
+      tipBg: cssVar("--tip-bg"), tipInk: cssVar("--tip-ink"),
+    };
+    return cachedColors;
+  };
 
   const MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
   const shortMonth = (m) => {
@@ -27,10 +44,16 @@
     return `${MONTHS[+mo - 1]} '${y.slice(2)}`;
   };
 
+  const monthLabelCache = new Map();
   const monthLabel = (m) => {
     if (!m) return "";
-    const [y, mo] = m.split("-");
-    return new Date(+y, +mo - 1, 1).toLocaleString("en-SG", { month: "short", year: "numeric" });
+    let lbl = monthLabelCache.get(m);
+    if (lbl === undefined) {
+      const [y, mo] = m.split("-");
+      lbl = `${MONTHS[+mo - 1]} ${y}`;
+      monthLabelCache.set(m, lbl);
+    }
+    return lbl;
   };
 
   let META = null;
@@ -39,6 +62,8 @@
   let activeType = null;     // null = all flat types
   let txSort = { col: "month", dir: -1 };
   let txFilter = "ALL";
+  let suggestCtrl = null;
+  let blockCtrl = null;
 
   /* ───────────────────────── search + routing ───────────────────────── */
   const input = $("#search");
@@ -56,6 +81,17 @@
     sel = -1;
   }
 
+  function updateSuggestSelection(prev, next) {
+    if (prev >= 0 && suggestBox.children[prev]) {
+      suggestBox.children[prev].setAttribute("aria-selected", "false");
+    }
+    if (next >= 0 && suggestBox.children[next]) {
+      const li = suggestBox.children[next];
+      li.setAttribute("aria-selected", "true");
+      li.scrollIntoView({ block: "nearest" });
+    }
+  }
+
   function paintSuggest() {
     if (!items.length) { closeSuggest(); return; }
     suggestBox.innerHTML = items.map((b, i) => `
@@ -68,14 +104,24 @@
   }
 
   async function doSuggest(q) {
+    if (suggestCtrl) { suggestCtrl.abort(); suggestCtrl = null; }
     if (!q || q.trim().length < 2) { items = []; closeSuggest(); return; }
+    const ctrl = new AbortController();
+    suggestCtrl = ctrl;
     try {
-      const r = await fetch(`api/suggest?q=${encodeURIComponent(q)}`);
+      const r = await fetch(`api/suggest?q=${encodeURIComponent(q)}`, { signal: ctrl.signal });
       const d = await r.json();
+      if (suggestCtrl !== ctrl) return;
       items = d.results || [];
       sel = items.length ? 0 : -1;
       paintSuggest();
-    } catch (e) { items = []; closeSuggest(); }
+    } catch (e) {
+      if (e.name === "AbortError") return;
+      items = [];
+      closeSuggest();
+    } finally {
+      if (suggestCtrl === ctrl) suggestCtrl = null;
+    }
   }
 
   input.addEventListener("input", () => {
@@ -87,9 +133,15 @@
 
   input.addEventListener("keydown", (e) => {
     if (suggestBox.hidden) return;
-    if (e.key === "ArrowDown") { e.preventDefault(); sel = Math.min(sel + 1, items.length - 1); paintSuggest(); }
-    else if (e.key === "ArrowUp") { e.preventDefault(); sel = Math.max(sel - 1, 0); paintSuggest(); }
-    else if (e.key === "Enter") {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      const next = Math.min(sel + 1, items.length - 1);
+      if (next !== sel) { const prev = sel; sel = next; updateSuggestSelection(prev, next); }
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      const next = Math.max(sel - 1, 0);
+      if (next !== sel) { const prev = sel; sel = next; updateSuggestSelection(prev, next); }
+    } else if (e.key === "Enter") {
       if (sel >= 0 && items[sel]) { e.preventDefault(); choose(items[sel]); }
       else if (items[0]) { e.preventDefault(); choose(items[0]); }
     } else if (e.key === "Escape") closeSuggest();
@@ -122,6 +174,7 @@
     const h = decodeURIComponent(location.hash || "");
     const m = h.match(/^#\/b\/(.+)$/);
     if (!m) {
+      if (blockCtrl) { blockCtrl.abort(); blockCtrl = null; }
       $("#result").hidden = true;
       $("#hero").hidden = false;
       window.scrollTo({ top: 0 });
@@ -131,23 +184,30 @@
   }
 
   async function loadBlock(key) {
+    if (blockCtrl) { blockCtrl.abort(); blockCtrl = null; }
+    const ctrl = new AbortController();
+    blockCtrl = ctrl;
     $("#hero").hidden = true;
     $("#result").hidden = false;
     $("#result").classList.add("loading");
     try {
-      const r = await fetch(`api/block?key=${encodeURIComponent(key)}`);
+      const r = await fetch(`api/block?key=${encodeURIComponent(key)}`, { signal: ctrl.signal });
       if (!r.ok) throw new Error("not found");
       const d = await r.json();
+      if (blockCtrl !== ctrl) return;
       CURRENT = d;
       activeType = null;
       render(d);
       $("#result").classList.remove("loading");
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (e) {
+      if (e.name === "AbortError") return;
       $("#result").classList.remove("loading");
       $("#result").hidden = true;
       $("#hero").hidden = false;
       toast("Block not found — try the search box.");
+    } finally {
+      if (blockCtrl === ctrl) blockCtrl = null;
     }
   }
 
@@ -223,9 +283,7 @@
     }));
   }
 
-  const chartOpts = (label) => {
-    const C = themeColors();
-    return {
+  const chartOpts = (label, C) => ({
     responsive: true,
     maintainAspectRatio: false,
     interaction: { mode: "index", intersect: false },
@@ -265,19 +323,19 @@
       },
     },
     elements: { point: { radius: 0, hoverRadius: 4 }, line: { tension: 0.25, borderWidth: 2 } },
-    };
-  };
+  });
 
   function seriesFor(d, field) {
     const pts = activeType ? (d.series.by_type[activeType] || []) : (d.series.all || []);
     return {
-      labels: pts.map((p) => p.q.replace(" Q", " Q")),
+      labels: pts.map((p) => p.q),
       data: pts.map((p) => p[field]),
       meta: pts.map((p) => p.n),
     };
   }
 
   function renderCharts(d) {
+    const C = themeColors();
     const mk = (id, field, color, labelFn) => {
       const s = seriesFor(d, field);
       const cfg = {
@@ -293,12 +351,11 @@
             fill: true,
           }],
         },
-        options: chartOpts(labelFn),
+        options: chartOpts(labelFn, C),
       };
       if (charts[id]) { charts[id].data = cfg.data; charts[id].options = cfg.options; charts[id].update("none"); }
       else charts[id] = new Chart($("#" + id), cfg);
     };
-    const C = themeColors();
     mk("pricechart", "price", C.accent, (v) => money(v));
     mk("psfchart", "psf", C.blue, (v) => money(v));
 
@@ -368,8 +425,6 @@
           <td class="num ${pctCls(r.vs_this)} c-vs">${pctTxt(r.vs_this)}</td>
         </tr>`;
       }).join("")}</tbody>`;
-    $$("#neartable tbody tr[data-key]").forEach((tr) =>
-      tr.addEventListener("click", () => { location.hash = "#/b/" + encodeURIComponent(tr.dataset.key); }));
   }
 
   function renderTx(d) {
@@ -424,12 +479,20 @@
       `${num(rows.length)} transactions${filter !== "ALL" ? " (" + titleCase(filter) + ")" : ""}` +
       (rows.length > shown.length ? ` · showing newest/most relevant ${shown.length} — narrow with the filter` : "") +
       (d.tx_truncated ? " · oldest rows trimmed at 600" : "");
-    $$("#txtable thead th").forEach((th) => th.addEventListener("click", () => {
-      const c = th.dataset.c;
-      txSort = { col: c, dir: txSort.col === c ? -txSort.dir : (c === "month" ? -1 : 1) };
-      drawTx(d);
-    }));
   }
+
+  // Delegated listeners (attached once; survive table innerHTML rebuilds)
+  $("#neartable").addEventListener("click", (e) => {
+    const tr = e.target.closest("tbody tr[data-key]");
+    if (tr) location.hash = "#/b/" + encodeURIComponent(tr.dataset.key);
+  });
+  $("#txtable").addEventListener("click", (e) => {
+    const th = e.target.closest("thead th[data-c]");
+    if (!th || !CURRENT) return;
+    const c = th.dataset.c;
+    txSort = { col: c, dir: txSort.col === c ? -txSort.dir : (c === "month" ? -1 : 1) };
+    drawTx(CURRENT);
+  });
 
   /* Raster OSM tiles (no API key, no WebGL): 3x2 tiles, pin in the middle. */
   const TILE = 256;
@@ -460,6 +523,9 @@
     const left = W / 2 - x, top = H / 2 - y;
     const x0 = Math.floor((x - W / 2) / TILE), x1 = Math.floor((x + W / 2) / TILE);
     const y0 = Math.floor((y - H / 2) / TILE), y1 = Math.floor((y + H / 2) / TILE);
+    const gridKey = `${d.lat},${d.lon},${W},${H},${x0},${x1},${y0},${y1}`;
+    if (box.dataset.gridKey === gridKey) return;
+    box.dataset.gridKey = gridKey;
     const n = 2 ** z;
     let html = "";
     for (let tx = x0; tx <= x1; tx++) {
@@ -497,8 +563,34 @@
   }
 
   /* ───────────────────────── theme ───────────────────────── */
+  function applyChartTheme(chart, color, C) {
+    const ds = chart.data?.datasets?.[0];
+    if (ds) {
+      ds.borderColor = color;
+      ds.backgroundColor = color + "1f";
+    }
+    const tip = chart.options?.plugins?.tooltip;
+    if (tip) {
+      tip.backgroundColor = C.tipBg;
+      tip.titleColor = C.tipInk;
+      tip.bodyColor = C.tipInk;
+    }
+    const scales = chart.options?.scales;
+    if (scales?.x) {
+      if (scales.x.ticks) scales.x.ticks.color = C.muted;
+      if (scales.x.border) scales.x.border.color = C.line;
+    }
+    if (scales?.y) {
+      if (scales.y.grid) scales.y.grid.color = C.grid;
+      if (scales.y.ticks) scales.y.ticks.color = C.muted;
+    }
+    chart.update("none");
+  }
+
   function applyTheme(theme, persist = true) {
     document.documentElement.setAttribute("data-theme", theme);
+    cachedTheme = null;
+    cachedColors = null;
     if (persist) { try { localStorage.setItem("sgpfyi-theme", theme); } catch (e) {} }
     // keep the phone's status/address bar in step with the page
     const meta = document.querySelector('meta[name="theme-color"]');
@@ -510,9 +602,11 @@
       btn.setAttribute("aria-label", theme === "dark" ? "Switch to light mode" : "Switch to dark mode");
       btn.title = theme === "dark" ? "Light mode" : "Dark mode";
     }
-    if (CURRENT) {
-      Object.values(charts).forEach((c) => { try { c.destroy(); } catch (e) {} });
-      charts = {};
+    if (CURRENT && (charts.pricechart || charts.psfchart)) {
+      const C = themeColors();
+      if (charts.pricechart) applyChartTheme(charts.pricechart, C.accent, C);
+      if (charts.psfchart) applyChartTheme(charts.psfchart, C.blue, C);
+    } else if (CURRENT) {
       renderCharts(CURRENT);
     }
   }
